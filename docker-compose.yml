@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: notifier
+      POSTGRES_PASSWORD: notifier
+      POSTGRES_DB: notifier
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notifier"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mockprovider:
+    build: .
+    entrypoint: ["/app/mockprovider"]
+    environment:
+      FAIL_RATE: "0.2"
+
+  app:
+    build: .
+    depends_on:
+      postgres: {condition: service_healthy}
+      mockprovider: {condition: service_started}
+    ports: ["8080:8080"]
+    environment:
+      DATABASE_URL: postgres://notifier:notifier@postgres:5432/notifier?sslmode=disable&pool_max_conns=20
+      # Put your webhook.site URL in a .env file to use it instead of the mock:
+      #   PROVIDER_URL=https://webhook.site/<your-uuid>
+      PROVIDER_URL: ${PROVIDER_URL:-http://mockprovider:8081/}
+      RATE_LIMIT_PER_SEC: "100"
+      MAX_ATTEMPTS: "5"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

@@ -1,0 +1,146 @@
+openapi: 3.0.3
+info:
+  title: Notification System API
+  version: 1.0.0
+  description: Event-driven notification system (SMS, Email, Push).
+paths:
+  /api/v1/notifications:
+    post:
+      summary: Create a notification
+      parameters:
+        - {name: Idempotency-Key, in: header, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateNotification'}
+      responses:
+        '202': {description: Accepted, content: {application/json: {schema: {$ref: '#/components/schemas/Notification'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+    get:
+      summary: List notifications (keyset pagination)
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [pending, processing, sent, failed, cancelled]}}
+        - {name: channel, in: query, schema: {type: string, enum: [sms, email, push]}}
+        - {name: batch_id, in: query, schema: {type: string}}
+        - {name: from, in: query, description: RFC3339, schema: {type: string, format: date-time}}
+        - {name: to, in: query, description: RFC3339 (exclusive), schema: {type: string, format: date-time}}
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: Page of notifications
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Notification'}}
+                  next_cursor: {type: string}
+  /api/v1/notifications/batch:
+    post:
+      summary: Create up to 1000 notifications (all-or-nothing validation)
+      parameters:
+        - {name: Idempotency-Key, in: header, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notifications:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: {$ref: '#/components/schemas/CreateNotification'}
+      responses:
+        '202': {description: Accepted}
+        '400': {$ref: '#/components/responses/Error'}
+  /api/v1/notifications/{id}:
+    get:
+      summary: Get notification status
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Notification'}}}}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/notifications/{id}/cancel:
+    post:
+      summary: Cancel a pending notification
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        '200': {description: Cancelled}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/batches/{id}:
+    get:
+      summary: Batch status summary and notifications
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/batches/{id}/cancel:
+    post:
+      summary: Cancel all pending notifications of a batch
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        '200': {description: OK}
+  /api/v1/metrics:
+    get:
+      summary: Queue depth, success/failure rates, latency percentiles
+      responses:
+        '200': {description: OK}
+  /health:
+    get:
+      summary: Health check
+      responses:
+        '200': {description: Healthy}
+        '503': {description: Unhealthy}
+components:
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: object
+                properties:
+                  code: {type: string}
+                  message: {type: string}
+                  details: {type: array, items: {type: object}}
+  schemas:
+    CreateNotification:
+      type: object
+      required: [to, channel, content]
+      properties:
+        to: {type: string, example: '+905551234567'}
+        channel: {type: string, enum: [sms, email, push]}
+        content: {type: string, example: Your message}
+        priority: {type: string, enum: [high, normal, low], default: normal}
+        idempotency_key: {type: string}
+        scheduled_at: {type: string, format: date-time}
+    Notification:
+      type: object
+      properties:
+        id: {type: string}
+        batch_id: {type: string}
+        to: {type: string}
+        channel: {type: string}
+        content: {type: string}
+        priority: {type: string}
+        status: {type: string, enum: [pending, processing, sent, failed, cancelled]}
+        attempts: {type: integer}
+        max_attempts: {type: integer}
+        scheduled_at: {type: string, format: date-time}
+        provider_message_id: {type: string}
+        last_error: {type: string}
+        correlation_id: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        sent_at: {type: string, format: date-time}
