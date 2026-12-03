@@ -373,7 +373,9 @@ func CorrelationID(ctx context.Context) string {
 	return v
 }
 
-func ctxOf(corr string) context.Context { return context.WithValue(context.Background(), ctxKey{}, corr) }
+func ctxOf(corr string) context.Context {
+	return context.WithValue(context.Background(), ctxKey{}, corr)
+}
 
 func (s *Server) correlationMW(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

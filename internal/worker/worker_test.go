@@ -31,11 +31,17 @@ func (f *fakeStore) last() string {
 func (f *fakeStore) Claim(context.Context, domain.Channel, int, time.Time) ([]domain.Notification, error) {
 	return nil, nil
 }
-func (f *fakeStore) MarkSent(context.Context, string, string, time.Time) error  { f.rec("sent"); return nil }
-func (f *fakeStore) MarkRetry(context.Context, string, time.Time, string) error { f.rec("retry"); return nil }
-func (f *fakeStore) MarkFailed(context.Context, string, string) error           { f.rec("failed"); return nil }
-func (f *fakeStore) Release(context.Context, string, time.Time) error           { f.rec("release"); return nil }
-func (f *fakeStore) RecoverStale(context.Context, time.Time) (int64, error)     { return 0, nil }
+func (f *fakeStore) MarkSent(context.Context, string, string, time.Time) error {
+	f.rec("sent")
+	return nil
+}
+func (f *fakeStore) MarkRetry(context.Context, string, time.Time, string) error {
+	f.rec("retry")
+	return nil
+}
+func (f *fakeStore) MarkFailed(context.Context, string, string) error       { f.rec("failed"); return nil }
+func (f *fakeStore) Release(context.Context, string, time.Time) error       { f.rec("release"); return nil }
+func (f *fakeStore) RecoverStale(context.Context, time.Time) (int64, error) { return 0, nil }
 
 type fakeSender struct{ err error }
 
