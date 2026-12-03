@@ -146,7 +146,9 @@ paths:
   /api/v1/batches/{id}/cancel:
     post:
       summary: Cancel all pending notifications of a batch
-      description: An unknown batch id is not an error; it returns `cancelled = 0`.
+      description: |
+        An unknown batch id is not an error; it returns `cancelled = 0`. Unlike
+        cancelling a single notification, this sends no `/ws` events.
       parameters: [{name: id, in: path, required: true, schema: {type: string}}]
       responses:
         '200':
@@ -216,6 +218,52 @@ paths:
                   uptime_seconds: {type: integer}
                   note: {type: string}
         '500': {$ref: '#/components/responses/InternalError'}
+  /ws:
+    get:
+      summary: Live status updates over WebSocket
+      description: |
+        Upgrades to a WebSocket that streams status events for one notification
+        and/or one batch (an event matching either is sent). Give at least one of
+        `notification_id` and `batch_id`. Only same-origin browser requests are
+        accepted.
+
+        With `notification_id`, the first message is the notification's current
+        status, so a change made before the connection opened is not missed. With
+        only `batch_id` there is no initial message. Every message is one JSON
+        event:
+
+        ```json
+        {"type": "notification.status", "notification_id": "6f1c...", "batch_id": "b2e4...",
+         "status": "failed", "attempts": 2, "last_error": "provider returned 503",
+         "updated_at": "2026-05-06T07:08:09Z"}
+        ```
+
+        An event is sent after a change is stored: a delivery result (`sent`,
+        `pending` with `last_error` when a retry is scheduled, `failed`) or the
+        cancellation of a single notification. Creating a notification, a worker
+        picking it up (`processing`) and `POST /api/v1/batches/{id}/cancel` send
+        no events.
+
+        `batch_id` and `last_error` are omitted when empty. Client messages are
+        ignored. The server pings every 30 s and closes connections that do not
+        answer. A client that falls more than 16 events behind is disconnected
+        with close code 1013 (try again later); it should reconnect and re-read
+        the status from the API.
+      parameters:
+        - {name: notification_id, in: query, schema: {type: string}}
+        - {name: batch_id, in: query, schema: {type: string}}
+      responses:
+        '101': {description: Switching Protocols; the connection is now a WebSocket}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503':
+          description: Live updates are not enabled on this server
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example:
+                error: {code: unavailable, message: live updates are not enabled}
   /health:
     get:
       summary: Health check
@@ -262,7 +310,8 @@ components:
               type: string
               description: |
                 Machine-readable code: invalid_json, validation_error, invalid_batch_size,
-                invalid_query, not_found, not_cancellable, template_name_taken, internal_error.
+                invalid_query, not_found, not_cancellable, template_name_taken, unavailable,
+                internal_error.
             message: {type: string}
             details: {type: array, items: {$ref: '#/components/schemas/FieldError'}}
     FieldError:

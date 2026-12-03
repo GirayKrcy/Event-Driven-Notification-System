@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GirayKrcy/notifier/internal/domain"
+	"github.com/GirayKrcy/notifier/internal/events"
 	"github.com/GirayKrcy/notifier/internal/metrics"
 	"github.com/GirayKrcy/notifier/internal/store"
 )
@@ -31,16 +32,44 @@ type templateStore interface {
 	GetTemplate(ctx context.Context, id string) (domain.Template, error)
 }
 
+// notificationStore is the part of the store /ws and cancel use; tests swap in a fake.
+type notificationStore interface {
+	Get(ctx context.Context, id string) (domain.Notification, error)
+	Cancel(ctx context.Context, id string) (domain.Notification, error)
+}
+
+// eventHub is what the API uses from *events.Hub: /ws subscribes, cancel publishes.
+type eventHub interface {
+	Subscribe(f events.Filter) (<-chan events.Event, func(), error)
+	Publish(e events.Event)
+}
+
 type Server struct {
 	st          *store.Store
 	tpl         templateStore
+	notes       notificationStore
+	hub         eventHub // nil: live updates disabled, /ws answers 503
 	m           *metrics.Metrics
 	log         *slog.Logger
 	maxAttempts int
 }
 
 func NewServer(st *store.Store, m *metrics.Metrics, log *slog.Logger, maxAttempts int) *Server {
-	return &Server{st: st, tpl: st, m: m, log: log, maxAttempts: maxAttempts}
+	return &Server{st: st, tpl: st, notes: st, m: m, log: log, maxAttempts: maxAttempts}
+}
+
+// WithHub enables live status updates on /ws from h and returns s.
+func (s *Server) WithHub(h *events.Hub) *Server {
+	if h != nil { // keep s.hub a true nil interface rather than one holding a nil *Hub
+		s.hub = h
+	}
+	return s
+}
+
+func (s *Server) publish(e events.Event) {
+	if s.hub != nil {
+		s.hub.Publish(e)
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -55,6 +84,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/templates", s.createTemplate)
 	mux.HandleFunc("GET /api/v1/templates/{id}", s.getTemplate)
 	mux.HandleFunc("GET /api/v1/metrics", s.metrics)
+	mux.HandleFunc("GET /ws", s.ws)
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
@@ -257,7 +287,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
-	n, err := s.st.Cancel(r.Context(), r.PathValue("id"))
+	n, err := s.notes.Cancel(r.Context(), r.PathValue("id"))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "notification not found", nil)
@@ -266,6 +296,7 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.internal(w, r, err)
 	default:
+		s.publish(events.NotificationStatus(n)) // n is the row as stored by the cancel
 		writeJSON(w, http.StatusOK, n)
 	}
 }
@@ -274,6 +305,9 @@ func parseListFilter(r *http.Request) (store.ListFilter, error) {
 	q := r.URL.Query()
 	f := store.ListFilter{Status: q.Get("status"), Channel: q.Get("channel"), BatchID: q.Get("batch_id"),
 		Cursor: q.Get("cursor"), Limit: 50}
+	if err := store.ValidateCursor(f.Cursor); err != nil {
+		return f, err
+	}
 	switch domain.Status(f.Status) {
 	case "", domain.Pending, domain.Processing, domain.Sent, domain.Failed, domain.Cancelled:
 	default:
@@ -311,7 +345,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	}
 	items, next, err := s.st.List(r.Context(), f)
 	if err != nil {
-		s.internal(w, r, err)
+		s.listFailed(w, r, err)
 		return
 	}
 	if items == nil {
@@ -322,6 +356,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getBatch(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	f, err := parseListFilter(r) // before any query: bad parameters never reach the database
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
+		return
+	}
 	summary, err := s.st.BatchSummary(r.Context(), id)
 	if err != nil {
 		s.internal(w, r, err)
@@ -331,15 +370,10 @@ func (s *Server) getBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "batch not found", nil)
 		return
 	}
-	f, err := parseListFilter(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
-		return
-	}
 	f.BatchID, f.Status, f.Channel = id, "", ""
 	items, next, err := s.st.List(r.Context(), f)
 	if err != nil {
-		s.internal(w, r, err)
+		s.listFailed(w, r, err)
 		return
 	}
 	var total int64
@@ -352,6 +386,9 @@ func (s *Server) getBatch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// cancelBatch publishes no events: the store returns only a count, not the
+// cancelled rows, so /ws watchers of these notifications are not told.
+// Documented on /ws in openapi.yaml.
 func (s *Server) cancelBatch(w http.ResponseWriter, r *http.Request) {
 	n, err := s.st.CancelBatch(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -441,6 +478,16 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "up"})
 }
 
+// listFailed answers a store.List error. parseListFilter already rejects bad
+// cursors; this keeps one that slips through a client error rather than a 500.
+func (s *Server) listFailed(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrInvalidCursor) {
+		writeErr(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
+		return
+	}
+	s.internal(w, r, err)
+}
+
 func (s *Server) internal(w http.ResponseWriter, r *http.Request, err error) {
 	s.log.Error("internal error", "correlation_id", CorrelationID(r.Context()), "error", err)
 	writeErr(w, http.StatusInternalServerError, "internal_error", "internal server error", nil)
@@ -479,6 +526,10 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap exposes the underlying writer so http.ResponseController and the
+// WebSocket library can still reach Hijack (and Flush) through the wrapper.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) logMW(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

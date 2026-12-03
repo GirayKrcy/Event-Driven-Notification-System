@@ -3,6 +3,7 @@ module github.com/GirayKrcy/notifier
 go 1.27.4
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	golang.org/x/time v0.16.0
