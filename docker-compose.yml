@@ -25,6 +25,7 @@ services:
       postgres: {condition: service_healthy}
       mockprovider: {condition: service_started}
     ports: ["8080:8080"]
+    stop_grace_period: 35s
     environment:
       DATABASE_URL: postgres://notifier:notifier@postgres:5432/notifier?sslmode=disable&pool_max_conns=20
       # Put your webhook.site URL in a .env file to use it instead of the mock:

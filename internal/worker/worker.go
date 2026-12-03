@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"sync"
@@ -56,7 +57,29 @@ type Engine struct {
 	cancelWork     context.CancelFunc
 }
 
-func New(cfg Config, st Store, sender Sender, m *metrics.Metrics, log *slog.Logger) *Engine {
+// validate rejects settings that would make the engine stall or spin without
+// ever sending (e.g. Burst 0 makes every limiter Wait fail).
+func (c Config) validate() error {
+	var errs []error
+	check := func(bad bool, format string, args ...any) {
+		if bad {
+			errs = append(errs, fmt.Errorf(format, args...))
+		}
+	}
+	check(c.RatePerSec <= 0, "RatePerSec must be > 0, got %v", c.RatePerSec)
+	check(c.Burst < 1, "Burst must be >= 1, got %d", c.Burst)
+	check(c.Workers < 1, "Workers must be >= 1, got %d", c.Workers)
+	check(c.BatchSize < 1, "BatchSize must be >= 1, got %d", c.BatchSize)
+	check(c.BackoffBase <= 0, "BackoffBase must be > 0, got %v", c.BackoffBase)
+	check(c.BackoffMax < c.BackoffBase, "BackoffMax (%v) must be >= BackoffBase (%v)", c.BackoffMax, c.BackoffBase)
+	check(c.LockTimeout <= 0, "LockTimeout must be > 0, got %v", c.LockTimeout)
+	return errors.Join(errs...)
+}
+
+func New(cfg Config, st Store, sender Sender, m *metrics.Metrics, log *slog.Logger) (*Engine, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("worker: invalid config: %w", err)
+	}
 	e := &Engine{
 		cfg: cfg, st: st, sender: sender, m: m, log: log,
 		limiters: map[domain.Channel]*rate.Limiter{},
@@ -69,7 +92,7 @@ func New(cfg Config, st Store, sender Sender, m *metrics.Metrics, log *slog.Logg
 		e.breakers[ch] = &breaker{threshold: cfg.BreakerThreshold, cooldown: cfg.BreakerCooldown}
 		e.jobs[ch] = make(chan domain.Notification, cfg.BatchSize)
 	}
-	return e
+	return e, nil
 }
 
 // Start launches dispatchers, workers and the stale-lock reaper.
