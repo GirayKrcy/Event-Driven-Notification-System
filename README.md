@@ -31,7 +31,8 @@ Run the tests (single command):
 go test ./...
 ```
 
-Local quality gate (format, vet, build, tests, golangci-lint): `.\check.ps1`
+Local quality gate: `.\check.ps1` (PowerShell), or on any OS:
+`gofmt -l . && go vet ./... && go test ./... && golangci-lint run`
 
 ## Architecture
 
@@ -150,15 +151,19 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8080/api/v1/notifications `
 ## Configuration
 
 Environment variables (defaults in parentheses): `DATABASE_URL`, `PROVIDER_URL`,
-`HTTP_ADDR` (`:8080`), `RATE_LIMIT_PER_SEC` (100), `RATE_LIMIT_BURST` (1),
-`WORKERS_PER_CHANNEL` (20), `CLAIM_BATCH_SIZE` (50), `MAX_ATTEMPTS` (5), `BACKOFF_BASE` (2s),
-`BACKOFF_MAX` (5m), `LOCK_TIMEOUT` (2m), `BREAKER_THRESHOLD` (10), `BREAKER_COOLDOWN` (15s),
-`LOG_LEVEL`. Invalid worker settings fail fast at startup instead of silently stalling delivery.
+`PROVIDER_TIMEOUT` (10s), `HTTP_ADDR` (`:8080`), `RATE_LIMIT_PER_SEC` (100), `RATE_LIMIT_BURST` (1),
+`WORKERS_PER_CHANNEL` (20), `CLAIM_BATCH_SIZE` (50), `POLL_INTERVAL` (250ms), `MAX_ATTEMPTS` (5),
+`BACKOFF_BASE` (2s), `BACKOFF_MAX` (5m), `LOCK_TIMEOUT` (2m), `BREAKER_THRESHOLD` (10),
+`BREAKER_COOLDOWN` (15s), `LOG_LEVEL`. The core worker settings (rate limit, burst, workers per
+channel, batch size, backoff, lock timeout) are validated at startup: the server exits with an
+error instead of silently stalling delivery. Unparseable values of other variables fall back to
+their defaults, and not every setting is range-checked yet.
 
 ## Verification
 
-- **External provider**: verified against webhook.site (response configured as 202 with the
-  expected JSON). Screenshot: `docs/webhook-site.png`.
+- **External provider**: verified against webhook.site: requests sent by the app arrive with the
+  expected JSON body (`to`, `channel`, `content`) and the `Idempotency-Key` and `X-Correlation-ID`
+  headers. Screenshot: `docs/webhook-site.png`.
 - **Load and retry behavior**: webhook.site's free tier allows only 50 requests, so load tests
   ran against the bundled mock provider (about 20% failure rate). A batch of 1000 SMS was
   fully delivered in about 35 seconds with 0 final failures. The metrics endpoint recorded
@@ -199,7 +204,13 @@ Environment variables (defaults in parentheses): `DATABASE_URL`, `PROVIDER_URL`,
 - **Claim query vs. future-dated rows.** Very many scheduled high-priority rows make the claim
   scan more expensive; a separate scheduling index or a partitioned table would help.
 - **No authentication**, out of scope for this assessment.
-
+- **Low rate limits vs. lock timeout.** Up to ~120 messages per channel can be claimed while waiting
+  for a rate-limit token (workers, job buffer and the dispatcher's batch). If
+  `120 / RATE_LIMIT_PER_SEC` seconds approaches `LOCK_TIMEOUT` (e.g. `RATE_LIMIT_PER_SEC=1` is about
+  120 s against the 2 min default), the reaper re-queues waiting messages and they may be sent
+  twice. Keep `LOCK_TIMEOUT` well above that value.
+- **Request size.** Request bodies are capped at 16 MB, so a batch of 1000 very large emails can
+  be rejected even though each item is within its character limit.
 ## AI-assisted development
 
 I built this with AI assistance and directed it deliberately. The full account is in
