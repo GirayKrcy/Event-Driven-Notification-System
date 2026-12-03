@@ -45,7 +45,7 @@ func main() {
 	m := metrics.New()
 	prov := provider.New(env("PROVIDER_URL", "http://localhost:8081/"), envDur("PROVIDER_TIMEOUT", 10*time.Second))
 
-	engine := worker.New(worker.Config{
+	engine, err := worker.New(worker.Config{
 		RatePerSec:       float64(envInt("RATE_LIMIT_PER_SEC", 100)),
 		Burst:            envInt("RATE_LIMIT_BURST", 1),
 		Workers:          envInt("WORKERS_PER_CHANNEL", 20),
@@ -57,6 +57,10 @@ func main() {
 		BreakerThreshold: envInt("BREAKER_THRESHOLD", 10),
 		BreakerCooldown:  envDur("BREAKER_COOLDOWN", 15*time.Second),
 	}, st, prov, m, log)
+	if err != nil {
+		log.Error("invalid worker config", "error", err)
+		os.Exit(1)
+	}
 
 	engCtx, engCancel := context.WithCancel(context.Background())
 	engine.Start(engCtx)
