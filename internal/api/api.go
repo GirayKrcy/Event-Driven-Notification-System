@@ -32,21 +32,23 @@ type templateStore interface {
 	GetTemplate(ctx context.Context, id string) (domain.Template, error)
 }
 
-// notificationGetter is the part of the store /ws uses; tests swap in a fake.
-type notificationGetter interface {
+// notificationStore is the part of the store /ws and cancel use; tests swap in a fake.
+type notificationStore interface {
 	Get(ctx context.Context, id string) (domain.Notification, error)
+	Cancel(ctx context.Context, id string) (domain.Notification, error)
 }
 
-// eventSource is what /ws subscribes to: an *events.Hub, or a fake in tests.
-type eventSource interface {
+// eventHub is what the API uses from *events.Hub: /ws subscribes, cancel publishes.
+type eventHub interface {
 	Subscribe(f events.Filter) (<-chan events.Event, func(), error)
+	Publish(e events.Event)
 }
 
 type Server struct {
 	st          *store.Store
 	tpl         templateStore
-	notes       notificationGetter
-	hub         eventSource // nil: live updates disabled, /ws answers 503
+	notes       notificationStore
+	hub         eventHub // nil: live updates disabled, /ws answers 503
 	m           *metrics.Metrics
 	log         *slog.Logger
 	maxAttempts int
@@ -62,6 +64,12 @@ func (s *Server) WithHub(h *events.Hub) *Server {
 		s.hub = h
 	}
 	return s
+}
+
+func (s *Server) publish(e events.Event) {
+	if s.hub != nil {
+		s.hub.Publish(e)
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -279,7 +287,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
-	n, err := s.st.Cancel(r.Context(), r.PathValue("id"))
+	n, err := s.notes.Cancel(r.Context(), r.PathValue("id"))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "notification not found", nil)
@@ -288,6 +296,7 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.internal(w, r, err)
 	default:
+		s.publish(events.NotificationStatus(n)) // n is the row as stored by the cancel
 		writeJSON(w, http.StatusOK, n)
 	}
 }
@@ -374,6 +383,9 @@ func (s *Server) getBatch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// cancelBatch publishes no events: the store returns only a count, not the
+// cancelled rows, so /ws watchers of these notifications are not told.
+// Documented on /ws in openapi.yaml.
 func (s *Server) cancelBatch(w http.ResponseWriter, r *http.Request) {
 	n, err := s.st.CancelBatch(r.Context(), r.PathValue("id"))
 	if err != nil {

@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/GirayKrcy/notifier/internal/domain"
+	"github.com/GirayKrcy/notifier/internal/events"
 	"github.com/GirayKrcy/notifier/internal/metrics"
 	"github.com/GirayKrcy/notifier/internal/provider"
 )
@@ -18,6 +20,7 @@ import (
 type fakeStore struct {
 	mu    sync.Mutex
 	calls []string
+	fail  map[string]error // write name ("sent", "retry", "failed") -> error it returns
 }
 
 func (f *fakeStore) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
@@ -34,13 +37,16 @@ func (f *fakeStore) Claim(context.Context, domain.Channel, int, time.Time) ([]do
 }
 func (f *fakeStore) MarkSent(context.Context, string, string, time.Time) error {
 	f.rec("sent")
-	return nil
+	return f.fail["sent"]
 }
 func (f *fakeStore) MarkRetry(context.Context, string, time.Time, string) error {
 	f.rec("retry")
-	return nil
+	return f.fail["retry"]
 }
-func (f *fakeStore) MarkFailed(context.Context, string, string) error       { f.rec("failed"); return nil }
+func (f *fakeStore) MarkFailed(context.Context, string, string) error {
+	f.rec("failed")
+	return f.fail["failed"]
+}
 func (f *fakeStore) Release(context.Context, string, time.Time) error       { f.rec("release"); return nil }
 func (f *fakeStore) RecoverStale(context.Context, time.Time) (int64, error) { return 0, nil }
 
@@ -100,6 +106,124 @@ func TestProcess(t *testing.T) {
 			}
 		})
 	}
+}
+
+type recordingPublisher struct {
+	mu  sync.Mutex
+	evs []events.Event
+}
+
+func (p *recordingPublisher) Publish(e events.Event) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.evs = append(p.evs, e)
+}
+
+func (p *recordingPublisher) events() []events.Event {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.evs)
+}
+
+func TestProcessPublishesStoredOutcome(t *testing.T) {
+	transient := &provider.Error{Status: 503, Err: errors.New("x")}
+	permanent := &provider.Error{Permanent: true, Status: 400, Err: errors.New("x")}
+	dbDown := errors.New("db down")
+	tests := []struct {
+		name         string
+		sendErr      error
+		storeFail    map[string]error
+		n            domain.Notification
+		wantStatus   string // "" = no event expected
+		wantAttempts int
+		wantLastErr  string // "" = last_error must be absent
+	}{
+		{name: "success", n: note(0), wantStatus: "sent", wantAttempts: 1},
+		{name: "transient error is pending with last_error", sendErr: transient, n: note(1),
+			wantStatus: "pending", wantAttempts: 2, wantLastErr: transient.Error()},
+		{name: "permanent error fails", sendErr: permanent, n: note(0),
+			wantStatus: "failed", wantAttempts: 1, wantLastErr: permanent.Error()},
+		{name: "transient error on last attempt fails", sendErr: transient, n: note(4),
+			wantStatus: "failed", wantAttempts: 5, wantLastErr: transient.Error()},
+		{name: "no event when MarkSent fails", storeFail: map[string]error{"sent": dbDown}, n: note(0)},
+		{name: "no event when MarkRetry fails", sendErr: transient, storeFail: map[string]error{"retry": dbDown}, n: note(0)},
+		{name: "no event when MarkFailed fails", sendErr: permanent, storeFail: map[string]error{"failed": dbDown}, n: note(0)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := &recordingPublisher{}
+			tc.n.BatchID = ptr("b1")
+			newEngine(t, &fakeStore{fail: tc.storeFail}, fakeSender{err: tc.sendErr}).WithPublisher(pub).process(tc.n)
+
+			got := pub.events()
+			if tc.wantStatus == "" {
+				if len(got) != 0 {
+					t.Fatalf("want no event, got %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("want exactly one event, got %+v", got)
+			}
+			e := got[0]
+			if e.Type != events.TypeNotificationStatus || e.NotificationID != tc.n.ID || e.BatchID == nil ||
+				*e.BatchID != "b1" || e.Status != tc.wantStatus || e.Attempts != tc.wantAttempts || e.UpdatedAt.IsZero() {
+				t.Fatalf("unexpected event %+v", e)
+			}
+			if gotErr := deref(e.LastError); gotErr != tc.wantLastErr {
+				t.Fatalf("last_error: got %q want %q", gotErr, tc.wantLastErr)
+			}
+		})
+	}
+}
+
+func TestReleasePublishesNothing(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(e *Engine)
+	}{
+		{"breaker open", func(e *Engine) { e.breakers[domain.SMS].openUntil = time.Now().Add(time.Hour) }},
+		{"shutting down", func(e *Engine) { e.cancelWork() }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, pub := &fakeStore{}, &recordingPublisher{}
+			e := newEngine(t, st, fakeSender{}).WithPublisher(pub)
+			tc.setup(e)
+			e.process(note(0))
+			if st.last() != "release" {
+				t.Fatalf("want release, store calls %v", st.calls)
+			}
+			if got := pub.events(); len(got) != 0 {
+				t.Fatalf("want no event on release, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestProcessWithoutPublisher(t *testing.T) {
+	var nilHub *events.Hub
+	for name, e := range map[string]*Engine{
+		"never set":   newEngine(t, &fakeStore{}, fakeSender{}),
+		"nil":         newEngine(t, &fakeStore{}, fakeSender{}).WithPublisher(nil),
+		"nil hub ptr": newEngine(t, &fakeStore{}, fakeSender{}).WithPublisher(nilHub),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e.process(note(0)) // must not panic
+			if got := e.st.(*fakeStore).last(); got != "sent" {
+				t.Fatalf("got %q want sent", got)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 func TestRateLimit(t *testing.T) {

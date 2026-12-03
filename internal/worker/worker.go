@@ -12,6 +12,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/GirayKrcy/notifier/internal/domain"
+	"github.com/GirayKrcy/notifier/internal/events"
 	"github.com/GirayKrcy/notifier/internal/metrics"
 	"github.com/GirayKrcy/notifier/internal/provider"
 )
@@ -27,6 +28,12 @@ type Store interface {
 
 type Sender interface {
 	Send(ctx context.Context, n domain.Notification) (string, error)
+}
+
+// Publisher receives a status event after each delivery outcome is stored.
+// *events.Hub implements it.
+type Publisher interface {
+	Publish(e events.Event)
 }
 
 type Config struct {
@@ -46,6 +53,7 @@ type Engine struct {
 	cfg      Config
 	st       Store
 	sender   Sender
+	pub      Publisher // nil: no events
 	m        *metrics.Metrics
 	log      *slog.Logger
 	limiters map[domain.Channel]*rate.Limiter
@@ -93,6 +101,24 @@ func New(cfg Config, st Store, sender Sender, m *metrics.Metrics, log *slog.Logg
 		e.jobs[ch] = make(chan domain.Notification, cfg.BatchSize)
 	}
 	return e, nil
+}
+
+// WithPublisher makes the engine publish status events to p and returns e.
+// Call it before Start.
+func (e *Engine) WithPublisher(p Publisher) *Engine {
+	e.pub = p
+	return e
+}
+
+// publishStored announces n's outcome. Call it only after the outcome was
+// written, so an event always matches what the database holds: n becomes the
+// stored row (one more attempt, the new status and last error).
+func (e *Engine) publishStored(n domain.Notification, st domain.Status, lastErr *string, at time.Time) {
+	if e.pub == nil {
+		return
+	}
+	n.Status, n.Attempts, n.LastError, n.UpdatedAt = st, n.Attempts+1, lastErr, at
+	e.pub.Publish(events.NotificationStatus(n))
 }
 
 // Start launches dispatchers, workers and the stale-lock reaper.
@@ -213,6 +239,7 @@ func (e *Engine) process(n domain.Notification) {
 			log.Error("mark sent failed", "error", err)
 			return
 		}
+		e.publishStored(n, domain.Sent, nil, now)
 		e.m.Sent(string(ch), now.Sub(n.CreatedAt))
 		log.Info("notification sent", "attempt", n.Attempts+1, "provider_message_id", msgID)
 		return
@@ -236,6 +263,7 @@ func (e *Engine) process(n domain.Notification) {
 			log.Error("mark failed failed", "error", err)
 			return
 		}
+		e.publishStored(n, domain.Failed, &msg, time.Now().UTC())
 		e.m.Failed(string(ch))
 		log.Error("notification failed permanently", "attempt", attempt, "permanent", permanent, "error", msg)
 		return
@@ -249,10 +277,13 @@ func (e *Engine) process(n domain.Notification) {
 		log.Error("mark retry failed", "error", err)
 		return
 	}
+	e.publishStored(n, domain.Pending, &msg, time.Now().UTC())
 	e.m.Retried(string(ch))
 	log.Warn("delivery failed, will retry", "attempt", attempt, "retry_in", delay.String(), "error", msg)
 }
 
+// release publishes no event: the notification is back to pending with the same
+// attempts, which is what a watcher already saw before it was claimed.
 func (e *Engine) release(n domain.Notification, next time.Time) {
 	ctx, cancel := persistCtx()
 	defer cancel()

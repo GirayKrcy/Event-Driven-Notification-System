@@ -32,12 +32,28 @@ func (f fakeNotes) Get(_ context.Context, id string) (domain.Notification, error
 	return n, nil
 }
 
+// Cancel mimics store.Cancel: only pending notifications can be cancelled.
+func (f fakeNotes) Cancel(_ context.Context, id string) (domain.Notification, error) {
+	n, ok := f[id]
+	if !ok {
+		return domain.Notification{}, store.ErrNotFound
+	}
+	if n.Status != domain.Pending {
+		return domain.Notification{}, store.ErrNotCancellable
+	}
+	n.Status, n.UpdatedAt = domain.Cancelled, time.Now().UTC()
+	f[id] = n
+	return n, nil
+}
+
 // fakeSource hands every subscriber the same channel, which the test controls.
 type fakeSource struct{ ch chan events.Event }
 
 func (f fakeSource) Subscribe(events.Filter) (<-chan events.Event, func(), error) {
 	return f.ch, func() {}, nil
 }
+
+func (fakeSource) Publish(events.Event) {}
 
 // syncBuffer collects log output written by server goroutines.
 type syncBuffer struct {
@@ -63,7 +79,7 @@ var wsNote = domain.Notification{ID: "n1", BatchID: strPtr("b1"), Status: domain
 	LastError: strPtr("provider returned 503"), UpdatedAt: time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)}
 
 // newWSServer runs the full handler chain (middleware included) on a real HTTP server.
-func newWSServer(t *testing.T, hub eventSource, logOut io.Writer) *httptest.Server {
+func newWSServer(t *testing.T, hub eventHub, logOut io.Writer) *httptest.Server {
 	t.Helper()
 	if logOut == nil {
 		logOut = io.Discard
@@ -110,7 +126,7 @@ func readEvent(t *testing.T, c *websocket.Conn) events.Event {
 func TestWSRejectedBeforeUpgrade(t *testing.T) {
 	tests := []struct {
 		name       string
-		hub        eventSource
+		hub        eventHub
 		query      string
 		wantStatus int
 		wantCode   string

@@ -63,6 +63,7 @@ func main() {
 		log.Error("invalid worker config", "error", err)
 		os.Exit(1)
 	}
+	engine.WithPublisher(hub) // the same hub /ws subscribes to
 
 	engCtx, engCancel := context.WithCancel(context.Background())
 	engine.Start(engCtx)

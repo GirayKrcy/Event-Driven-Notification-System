@@ -146,7 +146,9 @@ paths:
   /api/v1/batches/{id}/cancel:
     post:
       summary: Cancel all pending notifications of a batch
-      description: An unknown batch id is not an error; it returns `cancelled = 0`.
+      description: |
+        An unknown batch id is not an error; it returns `cancelled = 0`. Unlike
+        cancelling a single notification, this sends no `/ws` events.
       parameters: [{name: id, in: path, required: true, schema: {type: string}}]
       responses:
         '200':
@@ -235,6 +237,12 @@ paths:
          "status": "failed", "attempts": 2, "last_error": "provider returned 503",
          "updated_at": "2026-05-06T07:08:09Z"}
         ```
+
+        An event is sent after a change is stored: a delivery result (`sent`,
+        `pending` with `last_error` when a retry is scheduled, `failed`) or the
+        cancellation of a single notification. Creating a notification, a worker
+        picking it up (`processing`) and `POST /api/v1/batches/{id}/cancel` send
+        no events.
 
         `batch_id` and `last_error` are omitted when empty. Client messages are
         ignored. The server pings every 30 s and closes connections that do not
