@@ -155,6 +155,36 @@ paths:
                   batch_id: {type: string}
                   cancelled: {type: integer, description: Number of notifications moved to cancelled}
         '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/templates:
+    post:
+      summary: Create a message template
+      description: |
+        The name is stored with surrounding whitespace trimmed and must be unique.
+        The body may contain `{{variable}}` placeholders.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateTemplate'}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Template'}}}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409':
+          description: A template with this name already exists
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example:
+                error: {code: template_name_taken, message: a template with this name already exists}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/v1/templates/{id}:
+    get:
+      summary: Get a message template
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Template'}}}}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/InternalError'}
   /api/v1/metrics:
     get:
       summary: Queue depth, success/failure rates, latency percentiles
@@ -227,7 +257,7 @@ components:
               type: string
               description: |
                 Machine-readable code: invalid_json, validation_error, invalid_batch_size,
-                invalid_query, not_found, not_cancellable, internal_error.
+                invalid_query, not_found, not_cancellable, template_name_taken, internal_error.
             message: {type: string}
             details: {type: array, items: {$ref: '#/components/schemas/FieldError'}}
     FieldError:
@@ -277,6 +307,30 @@ components:
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         sent_at: {type: string, format: date-time}
+    CreateTemplate:
+      type: object
+      additionalProperties: false
+      required: [name, channel, body]
+      properties:
+        name: {type: string, description: 1-100 characters after trimming surrounding whitespace, example: order_shipped}
+        channel: {type: string, enum: [sms, email, push]}
+        body:
+          type: string
+          description: |
+            Max characters: sms 1600, email 100000, push 4096. Placeholders are
+            `{{name}}` or `{{ name }}` with ASCII letters, digits and underscore;
+            a malformed one such as `{{first-name}}` or `{{}}` is rejected with
+            `validation_error` on `body`.
+          example: 'Your order {{order_id}} has shipped'
+    Template:
+      type: object
+      required: [id, name, channel, body, created_at]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        channel: {type: string, enum: [sms, email, push]}
+        body: {type: string}
+        created_at: {type: string, format: date-time}
     ChannelStats:
       type: object
       properties:

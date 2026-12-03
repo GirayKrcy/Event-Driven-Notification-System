@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,15 +25,22 @@ var openapiYAML []byte
 
 const maxBatch = 1000
 
+// templateStore is the part of the store the template handlers use; tests swap in a fake.
+type templateStore interface {
+	CreateTemplate(ctx context.Context, t domain.Template) error
+	GetTemplate(ctx context.Context, id string) (domain.Template, error)
+}
+
 type Server struct {
 	st          *store.Store
+	tpl         templateStore
 	m           *metrics.Metrics
 	log         *slog.Logger
 	maxAttempts int
 }
 
 func NewServer(st *store.Store, m *metrics.Metrics, log *slog.Logger, maxAttempts int) *Server {
-	return &Server{st: st, m: m, log: log, maxAttempts: maxAttempts}
+	return &Server{st: st, tpl: st, m: m, log: log, maxAttempts: maxAttempts}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -44,6 +52,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/notifications/{id}/cancel", s.cancel)
 	mux.HandleFunc("GET /api/v1/batches/{id}", s.getBatch)
 	mux.HandleFunc("POST /api/v1/batches/{id}/cancel", s.cancelBatch)
+	mux.HandleFunc("POST /api/v1/templates", s.createTemplate)
+	mux.HandleFunc("GET /api/v1/templates/{id}", s.getTemplate)
 	mux.HandleFunc("GET /api/v1/metrics", s.metrics)
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
@@ -320,6 +330,49 @@ func (s *Server) cancelBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"batch_id": r.PathValue("id"), "cancelled": n})
+}
+
+type createTemplateReq struct {
+	Name    string `json:"name"`
+	Channel string `json:"channel"`
+	Body    string `json:"body"`
+}
+
+func (s *Server) createTemplate(w http.ResponseWriter, r *http.Request) {
+	var req createTemplateReq
+	if !decode(w, r, &req) {
+		return
+	}
+	if errs := domain.ValidateTemplate(req.Name, req.Channel, req.Body); len(errs) > 0 {
+		writeErr(w, http.StatusBadRequest, "validation_error", "request validation failed", errs)
+		return
+	}
+	t := domain.Template{
+		ID: uuid.NewString(), Name: strings.TrimSpace(req.Name), Channel: domain.Channel(req.Channel), Body: req.Body,
+		// Postgres keeps microseconds; truncate so the 201 body matches a later GET.
+		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+	}
+	err := s.tpl.CreateTemplate(r.Context(), t)
+	switch {
+	case errors.Is(err, store.ErrTemplateNameTaken):
+		writeErr(w, http.StatusConflict, "template_name_taken", "a template with this name already exists", nil)
+	case err != nil:
+		s.internal(w, r, err)
+	default:
+		writeJSON(w, http.StatusCreated, t)
+	}
+}
+
+func (s *Server) getTemplate(w http.ResponseWriter, r *http.Request) {
+	t, err := s.tpl.GetTemplate(r.Context(), r.PathValue("id"))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", "template not found", nil)
+	case err != nil:
+		s.internal(w, r, err)
+	default:
+		writeJSON(w, http.StatusOK, t)
+	}
 }
 
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {

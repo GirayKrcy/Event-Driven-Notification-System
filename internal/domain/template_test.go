@@ -2,8 +2,64 @@ package domain
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestValidateTemplate(t *testing.T) {
+	tests := []struct {
+		name       string
+		tplName    string
+		channel    string
+		body       string
+		wantFields []string // fields expected to fail, in order; nil = valid
+		wantMsg    string   // if set, the exact message of the last error
+	}{
+		{"valid sms", "welcome", "sms", "Hi {{name}}", nil, ""},
+		{"valid email", "welcome", "email", "Hi", nil, ""},
+		{"valid push", "welcome", "push", "Hi", nil, ""},
+		{"empty name", "", "sms", "Hi", []string{"name"}, ""},
+		{"whitespace-only name", "   ", "sms", "Hi", []string{"name"}, ""},
+		{"name of 100 multi-byte characters", strings.Repeat("ş", 100), "sms", "Hi", nil, ""},
+		{"name of 101 characters", strings.Repeat("a", 101), "sms", "Hi", []string{"name"}, ""},
+		{"surrounding whitespace not counted", "  " + strings.Repeat("a", 100) + "  ", "sms", "Hi", nil, ""},
+		{"unknown channel", "welcome", "fax", "Hi", []string{"channel"}, ""},
+		{"empty channel", "welcome", "", "Hi", []string{"channel"}, ""},
+		{"empty body", "welcome", "sms", "", []string{"body"}, ""},
+		{"sms body at limit counts runes", "welcome", "sms", strings.Repeat("ğ", 1600), nil, ""},
+		{"sms body over limit", "welcome", "sms", strings.Repeat("a", 1601), []string{"body"}, ""},
+		{"push body over limit", "welcome", "push", strings.Repeat("a", 4097), []string{"body"}, ""},
+		{"length not checked for unknown channel", "welcome", "fax", strings.Repeat("a", 5000), []string{"channel"}, ""},
+		{"all fields invalid", "", "fax", "", []string{"name", "channel", "body"}, ""},
+
+		// placeholders in the body
+		{"placeholder with hyphen", "welcome", "sms", "Hi {{first-name}}", []string{"body"},
+			"invalid placeholders: {{first-name}}"},
+		{"empty placeholder", "welcome", "sms", "Hi {{}}", []string{"body"}, "invalid placeholders: {{}}"},
+		{"invalid placeholders listed alphabetically once", "welcome", "sms", "{{}} {{first-name}} {{}} {{ok}}",
+			[]string{"body"}, "invalid placeholders: {{first-name}}, {{}}"},
+		{"valid placeholders need no values", "welcome", "sms", "Hi {{name}} / {{ name }}", nil, ""},
+		{"single braces are text", "welcome", "sms", "Hi {x}", nil, ""},
+		{"unclosed placeholder is text", "welcome", "sms", "Hi {{name", nil, ""},
+		{"placeholders checked for unknown channel too", "welcome", "fax", "Hi {{first-name}}",
+			[]string{"channel", "body"}, "invalid placeholders: {{first-name}}"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidateTemplate(tc.tplName, tc.channel, tc.body)
+			var got []string
+			for _, e := range errs {
+				got = append(got, e.Field)
+			}
+			if !reflect.DeepEqual(got, tc.wantFields) {
+				t.Fatalf("failed fields: got %v want %v", got, tc.wantFields)
+			}
+			if tc.wantMsg != "" && errs[len(errs)-1].Message != tc.wantMsg {
+				t.Fatalf("message: got %q want %q", errs[len(errs)-1].Message, tc.wantMsg)
+			}
+		})
+	}
+}
 
 func TestRender(t *testing.T) {
 	tests := []struct {
