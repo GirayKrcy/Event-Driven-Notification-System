@@ -110,6 +110,7 @@ The full description is in Swagger UI at `/docs`.
 | GET | `/api/v1/metrics` | queue depth, success and failure rates, latency |
 | POST | `/api/v1/templates` | create a message template |
 | GET | `/api/v1/templates/{id}` | get a template by ID |
+| GET | `/ws?notification_id=...` or `/ws?batch_id=...` | live status updates over WebSocket |
 | GET | `/health` | health check (database) |
 
 Validation rules: `to` must be an E.164 phone number for SMS and a valid address for email.
@@ -167,6 +168,36 @@ curl -X POST localhost:8080/api/v1/notifications -H 'Content-Type: application/j
 - The text is filled in when the notification is created and saved with it. This means that
   changing a template later cannot change notifications that are already queued, and the worker
   does not need to know about templates.
+
+## Live updates (WebSocket)
+
+Instead of asking the API again and again, a client can open a WebSocket and get a message every
+time the status of a notification changes.
+
+```js
+// in the browser console of http://localhost:8080/docs
+const ws = new WebSocket("ws://localhost:8080/ws?batch_id=<batch id>");
+ws.onmessage = e => console.log(e.data);
+```
+
+```json
+{"type":"notification.status","notification_id":"...","batch_id":"...","status":"sent","attempts":2,"updated_at":"..."}
+```
+
+- You must pass `notification_id` or `batch_id`. Without one the request is rejected with 400, and
+  an unknown notification returns 404. There is no way to watch everything.
+- With `notification_id`, the first message is the current status, so a client that connects late
+  does not miss what already happened. With `batch_id` there is no first message.
+- Events are sent after the database write succeeded: `sent`, `pending` (a retry, with
+  `last_error`), `failed`, and `cancelled` (single cancel). Creating a notification and batch
+  cancel do not send events.
+- The server sends a ping every 30 seconds. A client that is too slow is disconnected (close code
+  1013) and can reconnect and read the status from the API.
+- Only connections from the same origin are accepted, so the browser console test works on the
+  `/docs` page.
+
+Screenshot of a live run: `docs/websocket-live.png`.
+
 ## Observability
 
 - `/api/v1/metrics` shows how many notifications wait in each channel and priority, how many are
@@ -212,6 +243,10 @@ setting is range-checked yet.
   - **Templates.** I created a template and used it for a single notification and for a batch of
   three against a real PostgreSQL. The text was filled in correctly, the notification was
   delivered, and a missing variable returned 400 with a clear message.
+  - **WebSocket.** I scheduled a batch of 10 notifications, connected from the browser and watched
+  the events arrive when the time came, including two retries (`pending` with `last_error`)
+  followed by `sent`. The tests cover the event hub, the endpoint through the real middleware, and
+  the events sent by the worker and by cancel.
 - **CI.** GitHub Actions runs `go vet`, the tests with the race detector, and golangci-lint.
 
 ## Bonus features
@@ -222,7 +257,7 @@ setting is range-checked yet.
 | Scheduled notifications (`scheduled_at`) | done |
 | GitHub Actions CI | done |
 | Template system | done |
-| WebSocket updates | not done (status can be read from the API) |
+| WebSocket updates | done |
 | Distributed tracing | partly: the correlation ID travels from the API to the worker and the provider, but there is no OpenTelemetry |
 
 ## Limits and trade-offs
@@ -248,6 +283,11 @@ setting is range-checked yet.
 - **Request size.** Request bodies are limited to 16 MB, so a batch of 1000 very large emails can
   be rejected even if each email is within its character limit.
 - **No authentication.** It was outside the scope of this task.
+- **WebSocket events stay inside one instance.** The hub lives in the process, so a client only
+  receives events from the instance it is connected to. With several instances you would need
+  PostgreSQL `LISTEN/NOTIFY` or Redis pub/sub. Open connections are also cut when the server shuts
+  down, and in the rare case of a stuck worker (see above) an event may not match the database.
+- **No events for batch cancel**, because the store only returns the number of cancelled rows.
 
 ## How I used AI
 

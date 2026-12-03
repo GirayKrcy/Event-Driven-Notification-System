@@ -20,6 +20,7 @@ var (
 	ErrNotFound          = errors.New("not found")
 	ErrNotCancellable    = errors.New("notification can only be cancelled while pending")
 	ErrTemplateNameTaken = errors.New("template name already taken")
+	ErrInvalidCursor     = errors.New("invalid cursor")
 )
 
 type Store struct{ pool *pgxpool.Pool }
@@ -187,7 +188,7 @@ func (s *Store) List(ctx context.Context, f ListFilter) ([]domain.Notification, 
 	if f.Cursor != "" {
 		ts, id, err := decodeCursor(f.Cursor)
 		if err != nil {
-			return nil, "", fmt.Errorf("invalid cursor")
+			return nil, "", err
 		}
 		args = append(args, ts, id)
 		where = append(where, fmt.Sprintf("(created_at, id) < ($%d, $%d)", len(args)-1, len(args)))
@@ -228,20 +229,32 @@ func encodeCursor(t time.Time, id string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d|%s", t.UnixMicro(), id)))
 }
 
+// decodeCursor reverses encodeCursor. Every failure is ErrInvalidCursor: which
+// part was malformed does not help a client holding an opaque cursor.
 func decodeCursor(c string) (time.Time, string, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(c)
 	if err != nil {
-		return time.Time{}, "", err
+		return time.Time{}, "", ErrInvalidCursor
 	}
 	parts := strings.SplitN(string(raw), "|", 2)
 	if len(parts) != 2 {
-		return time.Time{}, "", errors.New("bad cursor")
+		return time.Time{}, "", ErrInvalidCursor
 	}
 	us, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil {
-		return time.Time{}, "", err
+		return time.Time{}, "", ErrInvalidCursor
 	}
 	return time.UnixMicro(us), parts[1], nil
+}
+
+// ValidateCursor checks a pagination cursor without touching the database, so
+// callers can reject a bad one up front. An empty cursor (first page) is valid.
+func ValidateCursor(c string) error {
+	if c == "" {
+		return nil
+	}
+	_, _, err := decodeCursor(c)
+	return err
 }
 
 // ---- worker side -----------------------------------------------------------

@@ -305,6 +305,9 @@ func parseListFilter(r *http.Request) (store.ListFilter, error) {
 	q := r.URL.Query()
 	f := store.ListFilter{Status: q.Get("status"), Channel: q.Get("channel"), BatchID: q.Get("batch_id"),
 		Cursor: q.Get("cursor"), Limit: 50}
+	if err := store.ValidateCursor(f.Cursor); err != nil {
+		return f, err
+	}
 	switch domain.Status(f.Status) {
 	case "", domain.Pending, domain.Processing, domain.Sent, domain.Failed, domain.Cancelled:
 	default:
@@ -342,7 +345,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	}
 	items, next, err := s.st.List(r.Context(), f)
 	if err != nil {
-		s.internal(w, r, err)
+		s.listFailed(w, r, err)
 		return
 	}
 	if items == nil {
@@ -353,6 +356,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getBatch(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	f, err := parseListFilter(r) // before any query: bad parameters never reach the database
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
+		return
+	}
 	summary, err := s.st.BatchSummary(r.Context(), id)
 	if err != nil {
 		s.internal(w, r, err)
@@ -362,15 +370,10 @@ func (s *Server) getBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "batch not found", nil)
 		return
 	}
-	f, err := parseListFilter(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
-		return
-	}
 	f.BatchID, f.Status, f.Channel = id, "", ""
 	items, next, err := s.st.List(r.Context(), f)
 	if err != nil {
-		s.internal(w, r, err)
+		s.listFailed(w, r, err)
 		return
 	}
 	var total int64
@@ -473,6 +476,16 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "up"})
+}
+
+// listFailed answers a store.List error. parseListFilter already rejects bad
+// cursors; this keeps one that slips through a client error rather than a 500.
+func (s *Server) listFailed(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrInvalidCursor) {
+		writeErr(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
+		return
+	}
+	s.internal(w, r, err)
 }
 
 func (s *Server) internal(w http.ResponseWriter, r *http.Request, err error) {
