@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	ErrNotFound       = errors.New("not found")
-	ErrNotCancellable = errors.New("notification can only be cancelled while pending")
+	ErrNotFound          = errors.New("not found")
+	ErrNotCancellable    = errors.New("notification can only be cancelled while pending")
+	ErrTemplateNameTaken = errors.New("template name already taken")
 )
 
 type Store struct{ pool *pgxpool.Pool }

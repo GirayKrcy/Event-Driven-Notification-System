@@ -108,6 +108,8 @@ The full description is in Swagger UI at `/docs`.
 | POST | `/api/v1/batches/{id}/cancel` | cancel all pending notifications of a batch |
 | GET | `/api/v1/notifications` | list with filters (`status`, `channel`, `from`, `to`) and cursor pagination |
 | GET | `/api/v1/metrics` | queue depth, success and failure rates, latency |
+| POST | `/api/v1/templates` | create a message template |
+| GET | `/api/v1/templates/{id}` | get a template by ID |
 | GET | `/health` | health check (database) |
 
 Validation rules: `to` must be an E.164 phone number for SMS and a valid address for email.
@@ -140,7 +142,31 @@ $body = @{ to="+905551234567"; channel="sms"; content="Hello" } | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri http://localhost:8080/api/v1/notifications `
   -ContentType "application/json" -Body $body
 ```
+## Templates
 
+A template is a message body with variables, for example `Hi {{name}}, your code is {{code}}`.
+You create it once and then use it when creating notifications.
+
+```bash
+# create a template
+curl -X POST localhost:8080/api/v1/templates -H 'Content-Type: application/json' \
+  -d '{"name":"welcome","channel":"sms","body":"Hi {{name}}, your code is {{code}}"}'
+
+# create a notification from it
+curl -X POST localhost:8080/api/v1/notifications -H 'Content-Type: application/json' \
+  -d '{"to":"+905551234567","template_id":"<template id>","variables":{"name":"Ayse","code":"4821"}}'
+```
+
+- Use either `content` or `template_id`, not both. `variables` can only be used with `template_id`.
+- If `channel` is left out, the template's channel is used. If it is given, it must match.
+- Variable names can contain letters, digits and underscores. `{{ name }}` with spaces is fine.
+- A missing variable, a malformed placeholder such as `{{first-name}}`, or an unknown `template_id`
+  returns 400. The same checks run for every item of a batch, and each template is loaded only
+  once per request.
+- Template names must be unique. There is no endpoint to edit or delete a template yet.
+- The text is filled in when the notification is created and saved with it. This means that
+  changing a template later cannot change notifications that are already queued, and the worker
+  does not need to know about templates.
 ## Observability
 
 - `/api/v1/metrics` shows how many notifications wait in each channel and priority, how many are
@@ -180,8 +206,12 @@ setting is range-checked yet.
   and p95 11.8 s, mostly waiting behind the rate limit.
 - **Automated tests.** There are unit tests for validation, the worker (success, temporary and
   permanent failure, last attempt, rate limit, backoff, circuit breaker, config checks), the API
-  (validation and batch limits) and the provider client (status handling, `Retry-After`, headers).
-  There are no automated tests yet for the database code.
+  (validation and batch limits), the provider client (status handling, `Retry-After`, headers)
+  and templates (variable filling, malformed placeholders, template-based creation including
+  batches). There are no automated tests yet for the database code.
+  - **Templates.** I created a template and used it for a single notification and for a batch of
+  three against a real PostgreSQL. The text was filled in correctly, the notification was
+  delivered, and a missing variable returned 400 with a clear message.
 - **CI.** GitHub Actions runs `go vet`, the tests with the race detector, and golangci-lint.
 
 ## Bonus features
@@ -191,7 +221,7 @@ setting is range-checked yet.
 | Failure handling (retries, backoff, circuit breaker, failed state) | done |
 | Scheduled notifications (`scheduled_at`) | done |
 | GitHub Actions CI | done |
-| Template system | not done |
+| Template system | done |
 | WebSocket updates | not done (status can be read from the API) |
 | Distributed tracing | partly: the correlation ID travels from the API to the worker and the provider, but there is no OpenTelemetry |
 
@@ -233,6 +263,9 @@ I built this with AI help and kept the decisions myself. The details are in
   went through them, picked three small changes I could check myself (provider tests, config
   validation, OpenAPI sync) and left the rest documented. I read every diff, ran `check.ps1` and
   made one commit per change.
+  - For the template bonus I gave Claude Code small tasks, one at a time (database and rendering,
+  then store and API, then using templates when creating notifications). I decided the rules
+  myself, for example filling the template at creation time and rejecting malformed placeholders.
 - I also asked a second, separate Claude session to review the branch. It found places where this
   documentation did not match the code, and I fixed them.
 - Linting found an unchecked error in AI-written code, and CI found a version mismatch in the lint

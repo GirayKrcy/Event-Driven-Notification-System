@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,15 +25,22 @@ var openapiYAML []byte
 
 const maxBatch = 1000
 
+// templateStore is the part of the store the template handlers use; tests swap in a fake.
+type templateStore interface {
+	CreateTemplate(ctx context.Context, t domain.Template) error
+	GetTemplate(ctx context.Context, id string) (domain.Template, error)
+}
+
 type Server struct {
 	st          *store.Store
+	tpl         templateStore
 	m           *metrics.Metrics
 	log         *slog.Logger
 	maxAttempts int
 }
 
 func NewServer(st *store.Store, m *metrics.Metrics, log *slog.Logger, maxAttempts int) *Server {
-	return &Server{st: st, m: m, log: log, maxAttempts: maxAttempts}
+	return &Server{st: st, tpl: st, m: m, log: log, maxAttempts: maxAttempts}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -44,6 +52,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/notifications/{id}/cancel", s.cancel)
 	mux.HandleFunc("GET /api/v1/batches/{id}", s.getBatch)
 	mux.HandleFunc("POST /api/v1/batches/{id}/cancel", s.cancelBatch)
+	mux.HandleFunc("POST /api/v1/templates", s.createTemplate)
+	mux.HandleFunc("GET /api/v1/templates/{id}", s.getTemplate)
 	mux.HandleFunc("GET /api/v1/metrics", s.metrics)
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
@@ -66,12 +76,14 @@ const swaggerHTML = `<!doctype html><html><head><title>API Docs</title>
 // ---- request / response helpers -------------------------------------------
 
 type createReq struct {
-	To             string     `json:"to"`
-	Channel        string     `json:"channel"`
-	Content        string     `json:"content"`
-	Priority       string     `json:"priority"`
-	IdempotencyKey string     `json:"idempotency_key"`
-	ScheduledAt    *time.Time `json:"scheduled_at"`
+	To             string            `json:"to"`
+	Channel        string            `json:"channel"`
+	Content        string            `json:"content"`
+	Priority       string            `json:"priority"`
+	IdempotencyKey string            `json:"idempotency_key"`
+	ScheduledAt    *time.Time        `json:"scheduled_at"`
+	TemplateID     string            `json:"template_id"`
+	Variables      map[string]string `json:"variables"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -99,10 +111,19 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-func (s *Server) build(r createReq, idx int, batchID *string, key, corr string, now time.Time) (domain.Notification, []domain.FieldError) {
-	errs := domain.Validate(domain.CreateRequest{
-		To: r.To, Channel: r.Channel, Content: r.Content, Priority: r.Priority, ScheduledAt: r.ScheduledAt,
-	}, now)
+// build resolves r's template (if any), validates the result and builds the
+// notification. A non-nil error is an unexpected store failure.
+func (s *Server) build(ctx context.Context, tr *templateResolver, r createReq, idx int, batchID *string,
+	key, corr string, now time.Time) (domain.Notification, []domain.FieldError, error) {
+	r, errs, err := tr.resolve(ctx, r)
+	if err != nil {
+		return domain.Notification{}, nil, err
+	}
+	if len(errs) == 0 { // content is only meaningful once the template is resolved
+		errs = domain.Validate(domain.CreateRequest{
+			To: r.To, Channel: r.Channel, Content: r.Content, Priority: r.Priority, ScheduledAt: r.ScheduledAt,
+		}, now)
+	}
 	if len(key) > 255 {
 		errs = append(errs, domain.FieldError{Field: "idempotency_key", Message: "max 255 characters"})
 	}
@@ -110,7 +131,7 @@ func (s *Server) build(r createReq, idx int, batchID *string, key, corr string, 
 		for i := range errs {
 			errs[i].Index = idx
 		}
-		return domain.Notification{}, errs
+		return domain.Notification{}, errs, nil
 	}
 	pr := domain.Priority(r.Priority)
 	if pr == "" {
@@ -129,7 +150,32 @@ func (s *Server) build(r createReq, idx int, batchID *string, key, corr string, 
 		To: r.To, Channel: domain.Channel(r.Channel), Content: r.Content, Priority: pr,
 		Status: domain.Pending, MaxAttempts: s.maxAttempts, ScheduledAt: r.ScheduledAt,
 		NextAttemptAt: next, CorrelationID: CorrelationID(ctxOf(corr)), CreatedAt: now, UpdatedAt: now,
-	}, nil
+	}, nil, nil
+}
+
+// buildBatch builds every item of a batch and collects all field errors
+// (all-or-nothing). Templates are resolved once per id across the batch.
+func (s *Server) buildBatch(ctx context.Context, reqs []createReq, batchID *string, hdrKey, corr string,
+	now time.Time) ([]domain.Notification, []domain.FieldError, error) {
+	tr := newTemplateResolver(s.tpl)
+	items := make([]domain.Notification, 0, len(reqs))
+	var allErrs []domain.FieldError
+	for i, req := range reqs {
+		key := req.IdempotencyKey
+		if key == "" && hdrKey != "" {
+			key = fmt.Sprintf("%s:%d", hdrKey, i)
+		}
+		n, errs, err := s.build(ctx, tr, req, i, batchID, key, corr, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(errs) > 0 {
+			allErrs = append(allErrs, errs...)
+			continue
+		}
+		items = append(items, n)
+	}
+	return items, allErrs, nil
 }
 
 // ---- handlers --------------------------------------------------------------
@@ -143,7 +189,12 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if key == "" {
 		key = r.Header.Get("Idempotency-Key")
 	}
-	n, errs := s.build(req, 0, nil, key, CorrelationID(r.Context()), time.Now().UTC())
+	n, errs, err := s.build(r.Context(), newTemplateResolver(s.tpl), req, 0, nil, key, CorrelationID(r.Context()),
+		time.Now().UTC())
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
 	if len(errs) > 0 {
 		writeErr(w, http.StatusBadRequest, "validation_error", "request validation failed", errs)
 		return
@@ -169,23 +220,11 @@ func (s *Server) createBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	batchID := uuid.NewString()
-	hdrKey := r.Header.Get("Idempotency-Key")
-	corr := CorrelationID(r.Context())
-	now := time.Now().UTC()
-
-	items := make([]domain.Notification, 0, len(body.Notifications))
-	var allErrs []domain.FieldError
-	for i, req := range body.Notifications {
-		key := req.IdempotencyKey
-		if key == "" && hdrKey != "" {
-			key = fmt.Sprintf("%s:%d", hdrKey, i)
-		}
-		n, errs := s.build(req, i, &batchID, key, corr, now)
-		if len(errs) > 0 {
-			allErrs = append(allErrs, errs...)
-			continue
-		}
-		items = append(items, n)
+	items, allErrs, err := s.buildBatch(r.Context(), body.Notifications, &batchID, r.Header.Get("Idempotency-Key"),
+		CorrelationID(r.Context()), time.Now().UTC())
+	if err != nil {
+		s.internal(w, r, err)
+		return
 	}
 	if len(allErrs) > 0 { // all-or-nothing
 		writeErr(w, http.StatusBadRequest, "validation_error", "batch validation failed; nothing was created", allErrs)
@@ -320,6 +359,49 @@ func (s *Server) cancelBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"batch_id": r.PathValue("id"), "cancelled": n})
+}
+
+type createTemplateReq struct {
+	Name    string `json:"name"`
+	Channel string `json:"channel"`
+	Body    string `json:"body"`
+}
+
+func (s *Server) createTemplate(w http.ResponseWriter, r *http.Request) {
+	var req createTemplateReq
+	if !decode(w, r, &req) {
+		return
+	}
+	if errs := domain.ValidateTemplate(req.Name, req.Channel, req.Body); len(errs) > 0 {
+		writeErr(w, http.StatusBadRequest, "validation_error", "request validation failed", errs)
+		return
+	}
+	t := domain.Template{
+		ID: uuid.NewString(), Name: strings.TrimSpace(req.Name), Channel: domain.Channel(req.Channel), Body: req.Body,
+		// Postgres keeps microseconds; truncate so the 201 body matches a later GET.
+		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+	}
+	err := s.tpl.CreateTemplate(r.Context(), t)
+	switch {
+	case errors.Is(err, store.ErrTemplateNameTaken):
+		writeErr(w, http.StatusConflict, "template_name_taken", "a template with this name already exists", nil)
+	case err != nil:
+		s.internal(w, r, err)
+	default:
+		writeJSON(w, http.StatusCreated, t)
+	}
+}
+
+func (s *Server) getTemplate(w http.ResponseWriter, r *http.Request) {
+	t, err := s.tpl.GetTemplate(r.Context(), r.PathValue("id"))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", "template not found", nil)
+	case err != nil:
+		s.internal(w, r, err)
+	default:
+		writeJSON(w, http.StatusOK, t)
+	}
 }
 
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {

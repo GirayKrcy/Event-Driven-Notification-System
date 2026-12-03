@@ -18,6 +18,8 @@ const (
 
 var AllChannels = []Channel{SMS, Email, Push}
 
+func (c Channel) valid() bool { return c == SMS || c == Email || c == Push }
+
 type Priority string
 
 const (
@@ -100,7 +102,7 @@ func Validate(r CreateRequest, now time.Time) []FieldError {
 	add := func(field, msg string) { errs = append(errs, FieldError{Field: field, Message: msg}) }
 
 	ch := Channel(r.Channel)
-	validChannel := ch == SMS || ch == Email || ch == Push
+	validChannel := ch.valid()
 	if !validChannel {
 		add("channel", "must be one of: sms, email, push")
 	}

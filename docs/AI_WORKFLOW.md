@@ -74,7 +74,47 @@ the integration (`docs/webhook-site.png`).
   rows. These are real but have little effect at this size.
 
 I kept this round small on purpose, so that every change could be reviewed and checked.
+## Template bonus
 
+I built the template system on a separate branch (`feat/templates`) in four small tasks, and I
+reviewed each one before the next:
+
+1. The database table and the function that fills in variables. To check the tests, I turned off
+   the code that collects malformed placeholders. Five test cases failed, and they passed again
+   after I reverted the change.
+2. Storing and reading templates through the API.
+3. Rejecting malformed placeholders such as `{{first-name}}` already when a template is saved
+   (the agent suggested this).
+4. Using templates when creating notifications, for single requests and for batches.
+
+Decisions I made:
+
+- **The template is filled in when the notification is created.** The finished text is saved with
+  the notification. A later template change cannot affect queued messages, the worker needs no
+  changes, and a missing variable is reported to the caller right away instead of failing later in
+  the background.
+- **Malformed placeholders are errors, not plain text.** Otherwise a customer could receive an SMS
+  that literally says `Hi {{first-name}}`.
+- **Variable names are ASCII only** (letters, digits, underscore). They are identifiers for API
+  clients, not text shown to users.
+- **I did not take one suggestion.** If an item has a template error, other errors of the same
+  item (for example a bad phone number) are shown only after the template error is fixed. Showing
+  both would have needed more code for little benefit.
+
+Things the agent did that I had not asked for:
+
+- It added an error type that lists the missing variables. I kept it because the API uses it to
+  build the error message.
+- It updated `openapi.yaml` on its own, because `CLAUDE.md` says the spec must follow every API
+  change. This showed me that the written rules work.
+- It added a message for `variables` sent without `template_id`. I kept it.
+
+How I checked it: unit tests, including one that counts database queries for a batch of 1000
+items (two template IDs, one query each). Then I ran it against a real PostgreSQL. A template was
+created and read back, a duplicate name returned 409, a malformed placeholder returned 400, and an
+unknown ID returned 404. A notification created from a template was filled in correctly and
+delivered, a missing variable returned 400 with a clear message, and a batch of three used the
+same template with different values.
 ## Process notes
 
 Two commit messages are wider than their content. The gofmt commit also added `CLAUDE.md` and
@@ -86,4 +126,4 @@ not rewrite it. Later commits keep to one topic each.
 - Add tests for the database code against a real PostgreSQL (claim order, idempotency, cancel).
 - Add a lease token for claimed rows, and recover from panics in workers.
 - Add a shared rate limiter for several instances, Prometheus metrics and priority aging.
-- Build the template system, WebSocket updates and OpenTelemetry tracing.
+- Build WebSocket updates and OpenTelemetry tracing, and add endpoints to edit and delete templates.
