@@ -6,10 +6,20 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/GirayKrcy/notifier/internal/domain"
 )
 
 // TypeNotificationStatus is the type of an event describing a notification's new status.
 const TypeNotificationStatus = "notification.status"
+
+// NotificationStatus describes n's current status as an event.
+func NotificationStatus(n domain.Notification) Event {
+	return Event{
+		Type: TypeNotificationStatus, NotificationID: n.ID, BatchID: n.BatchID, Status: string(n.Status),
+		Attempts: n.Attempts, LastError: n.LastError, UpdatedAt: n.UpdatedAt,
+	}
+}
 
 type Event struct {
 	Type           string    `json:"type"`

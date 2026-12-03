@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GirayKrcy/notifier/internal/domain"
+	"github.com/GirayKrcy/notifier/internal/events"
 	"github.com/GirayKrcy/notifier/internal/metrics"
 	"github.com/GirayKrcy/notifier/internal/store"
 )
@@ -31,16 +32,36 @@ type templateStore interface {
 	GetTemplate(ctx context.Context, id string) (domain.Template, error)
 }
 
+// notificationGetter is the part of the store /ws uses; tests swap in a fake.
+type notificationGetter interface {
+	Get(ctx context.Context, id string) (domain.Notification, error)
+}
+
+// eventSource is what /ws subscribes to: an *events.Hub, or a fake in tests.
+type eventSource interface {
+	Subscribe(f events.Filter) (<-chan events.Event, func(), error)
+}
+
 type Server struct {
 	st          *store.Store
 	tpl         templateStore
+	notes       notificationGetter
+	hub         eventSource // nil: live updates disabled, /ws answers 503
 	m           *metrics.Metrics
 	log         *slog.Logger
 	maxAttempts int
 }
 
 func NewServer(st *store.Store, m *metrics.Metrics, log *slog.Logger, maxAttempts int) *Server {
-	return &Server{st: st, tpl: st, m: m, log: log, maxAttempts: maxAttempts}
+	return &Server{st: st, tpl: st, notes: st, m: m, log: log, maxAttempts: maxAttempts}
+}
+
+// WithHub enables live status updates on /ws from h and returns s.
+func (s *Server) WithHub(h *events.Hub) *Server {
+	if h != nil { // keep s.hub a true nil interface rather than one holding a nil *Hub
+		s.hub = h
+	}
+	return s
 }
 
 func (s *Server) Routes() http.Handler {
@@ -55,6 +76,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/templates", s.createTemplate)
 	mux.HandleFunc("GET /api/v1/templates/{id}", s.getTemplate)
 	mux.HandleFunc("GET /api/v1/metrics", s.metrics)
+	mux.HandleFunc("GET /ws", s.ws)
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
@@ -479,6 +501,10 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap exposes the underlying writer so http.ResponseController and the
+// WebSocket library can still reach Hijack (and Flush) through the wrapper.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) logMW(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

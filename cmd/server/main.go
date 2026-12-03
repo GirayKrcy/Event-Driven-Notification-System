@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GirayKrcy/notifier/internal/api"
+	"github.com/GirayKrcy/notifier/internal/events"
 	"github.com/GirayKrcy/notifier/internal/metrics"
 	"github.com/GirayKrcy/notifier/internal/provider"
 	"github.com/GirayKrcy/notifier/internal/store"
@@ -43,6 +44,7 @@ func main() {
 
 	st := store.New(pool)
 	m := metrics.New()
+	hub := events.NewHub()
 	prov := provider.New(env("PROVIDER_URL", "http://localhost:8081/"), envDur("PROVIDER_TIMEOUT", 10*time.Second))
 
 	engine, err := worker.New(worker.Config{
@@ -67,7 +69,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              env("HTTP_ADDR", ":8080"),
-		Handler:           api.NewServer(st, m, log, envInt("MAX_ATTEMPTS", 5)).Routes(),
+		Handler:           api.NewServer(st, m, log, envInt("MAX_ATTEMPTS", 5)).WithHub(hub).Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {

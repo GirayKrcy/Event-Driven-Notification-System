@@ -3,8 +3,12 @@ package events
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/GirayKrcy/notifier/internal/domain"
 )
 
 func ptr(s string) *string { return &s }
@@ -125,6 +129,17 @@ func TestSlowSubscriberIsDropped(t *testing.T) {
 	h.Publish(Event{NotificationID: "n1", BatchID: ptr("b1")})
 	if _, ok := tryRecv(fast); !ok {
 		t.Fatal("fast subscriber should still receive events")
+	}
+}
+
+func TestNotificationStatus(t *testing.T) {
+	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	n := domain.Notification{ID: "n1", BatchID: ptr("b1"), Status: domain.Failed, Attempts: 3,
+		LastError: ptr("boom"), UpdatedAt: at, Content: "not part of the event"}
+	want := Event{Type: TypeNotificationStatus, NotificationID: "n1", BatchID: ptr("b1"), Status: "failed",
+		Attempts: 3, LastError: ptr("boom"), UpdatedAt: at}
+	if got := NotificationStatus(n); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v want %+v", got, want)
 	}
 }
 
