@@ -58,7 +58,7 @@ func (c *Client) Send(ctx context.Context, n domain.Notification) (string, error
 	if err != nil {
 		return "", &Error{Err: err} // network/timeout => transient
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	switch code := resp.StatusCode; {
