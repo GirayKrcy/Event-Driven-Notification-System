@@ -7,7 +7,8 @@ channel, idempotency, scheduled delivery, retries and status tracking.
 
 ## Quick start
 
-You need Docker with Compose. To run the tests you also need Go (the version in `go.mod`).
+You need Docker with Compose. To run the tests you also need Go. `go.mod` asks for Go 1.27. An
+older Go downloads that toolchain automatically, unless `GOTOOLCHAIN=local` is set.
 
 ```bash
 docker compose up --build        # or: docker-compose up --build
@@ -32,8 +33,8 @@ Run the tests with one command:
 go test ./...
 ```
 
-Local quality check: `.\check.ps1` on PowerShell, or on any system:
-`gofmt -l . && go vet ./... && go test ./... && golangci-lint run`
+Local quality check: `.\check.ps1` on PowerShell, or in a POSIX shell:
+`test -z "$(gofmt -l .)" && go vet ./... && go test ./... && golangci-lint run`
 
 ## How it works
 
@@ -59,6 +60,9 @@ Client -> REST API -> PostgreSQL (the notifications table is the queue)
 - The provider client (`internal/provider`) sends the HTTP request and decides whether the result
   is a success, a temporary failure or a permanent failure.
 - Metrics (`internal/metrics`) are kept in memory.
+- The event hub (`internal/events`) carries status changes inside the process. The worker
+  publishes an event after it saves a delivery result, and the API publishes one after a single
+  cancel. `/ws` subscribes to the hub and forwards matching events to the client.
 
 ### Why PostgreSQL is the queue
 
@@ -74,13 +78,14 @@ A notification moves through these statuses: `pending`, `processing`, then `sent
 
 | Provider result | Meaning | What happens |
 |---|---|---|
-| 2xx | success | status becomes `sent`, the provider `messageId` is saved |
+| 2xx | success | status becomes `sent`; a `messageId` in the response body is saved as `provider_message_id` |
 | 408, 429, 5xx, network error, timeout | temporary failure | retry later |
 | any other 4xx | permanent failure | status becomes `failed` right away |
 
-- Retries wait longer each time (2s, 4s, 8s and so on, up to 5 minutes) and add a random jitter,
-  so many failed messages do not retry at the same moment. If the provider sends a `Retry-After`
-  header, the worker waits at least that long.
+- The wait before a retry doubles each time. The actual wait is a random value between half and
+  all of it: 1-2 s, then 2-4 s, then 4-8 s, and at most 2.5-5 minutes. The randomness keeps failed
+  messages from retrying at the same moment. If the provider sends a `Retry-After` header, the
+  worker waits at least that long.
 - A notification is tried at most 5 times. After that it is marked `failed` and the last error
   stays visible in the API.
 - If a channel has 10 temporary failures in a row, a circuit breaker pauses that channel for 15
@@ -114,8 +119,9 @@ The full description is in Swagger UI at `/docs`.
 | GET | `/health` | health check (database) |
 
 Validation rules: `to` must be an E.164 phone number for SMS and a valid address for email.
-`content` is required. Content length limits are 1600 characters for SMS, 4096 for push and
-100000 for email. `priority` is `high`, `normal` or `low`. `scheduled_at` must be in the future.
+`content` is required unless `template_id` is used (see Templates). Content length limits are
+1600 characters for SMS, 4096 for push and 100000 for email. `priority` is `high`, `normal` or
+`low`. `scheduled_at` must be in the future.
 
 Examples:
 
@@ -225,28 +231,28 @@ setting is range-checked yet.
 
 - **Provider.** I sent requests to webhook.site and checked that they arrive with the expected
   JSON body (`to`, `channel`, `content`) and with the `Idempotency-Key` and `X-Correlation-ID`
-  headers. Screenshot: `docs/webhook-site.png`.
-- **Load and retries.** The free webhook.site plan allows only 50 requests, so I ran the load
-  test against the mock provider, which fails about 20% of the time. A batch of 1000 SMS was
-  delivered in about 35 seconds with 0 final failures. The metrics endpoint counted 238 retried
-  attempts, so there were 1238 provider calls in total. At 100 messages per second these calls
-  alone need at least 12.4 seconds, and the rest of the time is the wait before retries.
-  During the first 12 seconds about 80 messages were delivered per second, because roughly 20 of
-  the 100 calls per second were failed attempts that went back to the queue. Provider latency
-  was p50 0.4 ms and p95 0.6 ms (local mock). The time from creation to delivery was p50 6.3 s
-  and p95 11.8 s, mostly waiting behind the rate limit.
-- **Automated tests.** There are unit tests for validation, the worker (success, temporary and
-  permanent failure, last attempt, rate limit, backoff, circuit breaker, config checks), the API
-  (validation and batch limits), the provider client (status handling, `Retry-After`, headers)
-  and templates (variable filling, malformed placeholders, template-based creation including
-  batches). There are no automated tests yet for the database code.
-  - **Templates.** I created a template and used it for a single notification and for a batch of
+  headers. Screenshot of a request: `docs/webhook-site.png`.
+- **webhook.site response.** I set the webhook.site response to status 202 with a `messageId` in
+  the JSON body. The notification returned by the API showed this value in
+  `provider_message_id`.
+- **Load and retries.** The free webhook.site plan allows only 50 requests, so I used the mock
+  provider, which fails about 20% of requests. A batch of 1000 SMS was delivered in about 35
+  seconds with 0 final failures and 238 retries (1238 provider calls). Provider latency was p50
+  0.4 ms and p95 0.6 ms (local mock). Time from creation to delivery was p50 6.3 s and p95 11.8 s.
+  Most of this time was waiting for the rate limit and for retries.
+- **Automated tests.** Unit tests cover validation, the worker (success, temporary and permanent
+  failure, last attempt, rate limit, backoff, circuit breaker, config checks, the events it
+  publishes), the API (validation, batch limits, the cancel event, cursor validation),
+  the provider client (status handling, `Retry-After`, headers), templates (filling variables,
+  malformed placeholders, creating notifications from templates, also in batches), the event
+  hub, and the `/ws` endpoint through the real middleware chain, including `Hijack`. The database
+  code has no automated tests, except for cursor encoding.
+- **Templates.** I created a template and used it for a single notification and for a batch of
   three against a real PostgreSQL. The text was filled in correctly, the notification was
   delivered, and a missing variable returned 400 with a clear message.
-  - **WebSocket.** I scheduled a batch of 10 notifications, connected from the browser and watched
+- **WebSocket.** I scheduled a batch of 10 notifications, connected from the browser and watched
   the events arrive when the time came, including two retries (`pending` with `last_error`)
-  followed by `sent`. The tests cover the event hub, the endpoint through the real middleware, and
-  the events sent by the worker and by cancel.
+  followed by `sent`. Screenshot: `docs/websocket-live.png`.
 - **CI.** GitHub Actions runs `go vet`, the tests with the race detector, and golangci-lint.
 
 ## Bonus features
@@ -255,7 +261,7 @@ setting is range-checked yet.
 |---|---|
 | Failure handling (retries, backoff, circuit breaker, failed state) | done |
 | Scheduled notifications (`scheduled_at`) | done |
-| GitHub Actions CI | done |
+| GitHub Actions CI/CD | done |
 | Template system | done |
 | WebSocket updates | done |
 | Distributed tracing | partly: the correlation ID travels from the API to the worker and the provider, but there is no OpenTelemetry |
@@ -291,25 +297,10 @@ setting is range-checked yet.
 
 ## How I used AI
 
-I built this with AI help and kept the decisions myself. The details are in
-[`docs/AI_WORKFLOW.md`](docs/AI_WORKFLOW.md). In short:
-
-- Claude (chat) helped me design the system from the assessment text and wrote the first version.
-  The delivery and retry design, which the task left open, is the part I decided on: PostgreSQL
-  as the queue, temporary versus permanent errors, and the circuit breaker.
-- Claude Code worked in VS Code under written rules (`CLAUDE.md`) with one command
-  (`check.ps1`) that tells when a task is done.
-- I first asked Claude Code for a review without changing anything. It returned 21 findings. I
-  went through them, picked three small changes I could check myself (provider tests, config
-  validation, OpenAPI sync) and left the rest documented. I read every diff, ran `check.ps1` and
-  made one commit per change.
-  - For the template bonus I gave Claude Code small tasks, one at a time (database and rendering,
-  then store and API, then using templates when creating notifications). I decided the rules
-  myself, for example filling the template at creation time and rejecting malformed placeholders.
-- I also asked a second, separate Claude session to review the branch. It found places where this
-  documentation did not match the code, and I fixed them.
-- Linting found an unchecked error in AI-written code, and CI found a version mismatch in the lint
-  setup. Both were fixed in separate commits.
+Claude (chat) wrote the first version from the assessment text. Claude Code then reviewed the
+code and made the later changes one small task at a time, under the rules in `CLAUDE.md`, with
+`check.ps1` as the definition of done. I made the design decisions, read every diff and made the
+commits. Details are in [`docs/AI_WORKFLOW.md`](docs/AI_WORKFLOW.md).
 
 ## Project layout
 
@@ -322,6 +313,7 @@ internal/store      PostgreSQL access and migration runner
 internal/worker     processing engine (rate limit, retries, circuit breaker)
 internal/provider   provider HTTP client and error handling
 internal/metrics    in-memory metrics
+internal/events     in-process event hub for live status updates
 migrations          versioned SQL migrations
-docs                AI workflow notes and the webhook.site screenshot
+docs                AI workflow notes and two screenshots (webhook-site.png, websocket-live.png)
 ```
