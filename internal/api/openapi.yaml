@@ -16,6 +16,10 @@ paths:
         Replaying an existing idempotency key returns the original notification
         (202) instead of creating a duplicate. `idempotency_key` in the body takes
         precedence over the `Idempotency-Key` header.
+
+        Content comes either from `content` or from a template (`template_id` +
+        `variables`); see `CreateNotification`. The rendered text is stored as the
+        notification's content.
       parameters:
         - {name: Idempotency-Key, in: header, schema: {type: string, maxLength: 255}}
       requestBody:
@@ -57,7 +61,8 @@ paths:
         If any item fails validation nothing is created and every item's errors
         are returned (`details[].index` points at the item). When the
         `Idempotency-Key` header is set, items without their own
-        `idempotency_key` get the key `<header>:<index>`.
+        `idempotency_key` get the key `<header>:<index>`. Each distinct
+        `template_id` is looked up once per request.
       parameters:
         - {name: Idempotency-Key, in: header, schema: {type: string}}
       requestBody:
@@ -270,17 +275,35 @@ components:
     CreateNotification:
       type: object
       additionalProperties: false
-      required: [to, channel, content]
+      description: |
+        Give exactly one of `content` or `template_id`. Violations are reported as
+        `validation_error` with these `details[].field` values:
+        - `template_id`: both `content` and `template_id` given, or template not found
+        - `channel`: differs from the template's channel
+        - `variables`: given without `template_id`, or the template uses variables
+          that are missing (message `missing template variables: a, b`)
+        - `content`: neither given (`required`), or the rendered text exceeds the
+          channel limit
+      required: [to]
       properties:
         to:
           type: string
           description: 'sms: E.164 phone number; email: email address; push: device token (max 512)'
           example: '+905551234567'
-        channel: {type: string, enum: [sms, email, push]}
+        channel:
+          type: string
+          enum: [sms, email, push]
+          description: Required unless `template_id` is given; then it defaults to the template's channel.
         content:
           type: string
-          description: 'Max characters: sms 1600, email 100000, push 4096'
+          description: 'Max characters: sms 1600, email 100000, push 4096. Required unless `template_id` is given.'
           example: Your message
+        template_id: {type: string, description: Render the content from this template instead of `content`}
+        variables:
+          type: object
+          description: Values for the template's placeholders; only allowed with `template_id`. Extra keys are ignored.
+          additionalProperties: {type: string}
+          example: {name: Ali, order_id: '1042'}
         priority: {type: string, enum: [high, normal, low], default: normal}
         idempotency_key: {type: string, maxLength: 255}
         scheduled_at: {type: string, format: date-time, description: Must be in the future}

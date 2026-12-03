@@ -20,6 +20,8 @@ import (
 type fakeTemplates struct {
 	mu   sync.Mutex
 	byID map[string]domain.Template
+	gets map[string]int // GetTemplate calls per id
+	err  error          // if set, GetTemplate fails with it
 }
 
 func (f *fakeTemplates) CreateTemplate(_ context.Context, t domain.Template) error {
@@ -37,6 +39,13 @@ func (f *fakeTemplates) CreateTemplate(_ context.Context, t domain.Template) err
 func (f *fakeTemplates) GetTemplate(_ context.Context, id string) (domain.Template, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.gets == nil {
+		f.gets = map[string]int{}
+	}
+	f.gets[id]++
+	if f.err != nil {
+		return domain.Template{}, f.err
+	}
 	t, ok := f.byID[id]
 	if !ok {
 		return domain.Template{}, store.ErrNotFound
@@ -47,10 +56,18 @@ func (f *fakeTemplates) GetTemplate(_ context.Context, id string) (domain.Templa
 var seeded = domain.Template{ID: "tpl-1", Name: "welcome", Channel: domain.SMS, Body: "Hi {{name}}",
 	CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 
-func newTemplateServer() (http.Handler, *fakeTemplates) {
-	fake := &fakeTemplates{byID: map[string]domain.Template{seeded.ID: seeded}}
+func newServerWithTemplates(tpls ...domain.Template) (*Server, *fakeTemplates) {
+	fake := &fakeTemplates{byID: map[string]domain.Template{}}
+	for _, t := range tpls {
+		fake.byID[t.ID] = t
+	}
 	s := NewServer(nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 5)
 	s.tpl = fake
+	return s, fake
+}
+
+func newTemplateServer() (http.Handler, *fakeTemplates) {
+	s, fake := newServerWithTemplates(seeded)
 	return s.Routes(), fake
 }
 

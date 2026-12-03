@@ -76,12 +76,14 @@ const swaggerHTML = `<!doctype html><html><head><title>API Docs</title>
 // ---- request / response helpers -------------------------------------------
 
 type createReq struct {
-	To             string     `json:"to"`
-	Channel        string     `json:"channel"`
-	Content        string     `json:"content"`
-	Priority       string     `json:"priority"`
-	IdempotencyKey string     `json:"idempotency_key"`
-	ScheduledAt    *time.Time `json:"scheduled_at"`
+	To             string            `json:"to"`
+	Channel        string            `json:"channel"`
+	Content        string            `json:"content"`
+	Priority       string            `json:"priority"`
+	IdempotencyKey string            `json:"idempotency_key"`
+	ScheduledAt    *time.Time        `json:"scheduled_at"`
+	TemplateID     string            `json:"template_id"`
+	Variables      map[string]string `json:"variables"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -109,10 +111,19 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-func (s *Server) build(r createReq, idx int, batchID *string, key, corr string, now time.Time) (domain.Notification, []domain.FieldError) {
-	errs := domain.Validate(domain.CreateRequest{
-		To: r.To, Channel: r.Channel, Content: r.Content, Priority: r.Priority, ScheduledAt: r.ScheduledAt,
-	}, now)
+// build resolves r's template (if any), validates the result and builds the
+// notification. A non-nil error is an unexpected store failure.
+func (s *Server) build(ctx context.Context, tr *templateResolver, r createReq, idx int, batchID *string,
+	key, corr string, now time.Time) (domain.Notification, []domain.FieldError, error) {
+	r, errs, err := tr.resolve(ctx, r)
+	if err != nil {
+		return domain.Notification{}, nil, err
+	}
+	if len(errs) == 0 { // content is only meaningful once the template is resolved
+		errs = domain.Validate(domain.CreateRequest{
+			To: r.To, Channel: r.Channel, Content: r.Content, Priority: r.Priority, ScheduledAt: r.ScheduledAt,
+		}, now)
+	}
 	if len(key) > 255 {
 		errs = append(errs, domain.FieldError{Field: "idempotency_key", Message: "max 255 characters"})
 	}
@@ -120,7 +131,7 @@ func (s *Server) build(r createReq, idx int, batchID *string, key, corr string, 
 		for i := range errs {
 			errs[i].Index = idx
 		}
-		return domain.Notification{}, errs
+		return domain.Notification{}, errs, nil
 	}
 	pr := domain.Priority(r.Priority)
 	if pr == "" {
@@ -139,7 +150,32 @@ func (s *Server) build(r createReq, idx int, batchID *string, key, corr string, 
 		To: r.To, Channel: domain.Channel(r.Channel), Content: r.Content, Priority: pr,
 		Status: domain.Pending, MaxAttempts: s.maxAttempts, ScheduledAt: r.ScheduledAt,
 		NextAttemptAt: next, CorrelationID: CorrelationID(ctxOf(corr)), CreatedAt: now, UpdatedAt: now,
-	}, nil
+	}, nil, nil
+}
+
+// buildBatch builds every item of a batch and collects all field errors
+// (all-or-nothing). Templates are resolved once per id across the batch.
+func (s *Server) buildBatch(ctx context.Context, reqs []createReq, batchID *string, hdrKey, corr string,
+	now time.Time) ([]domain.Notification, []domain.FieldError, error) {
+	tr := newTemplateResolver(s.tpl)
+	items := make([]domain.Notification, 0, len(reqs))
+	var allErrs []domain.FieldError
+	for i, req := range reqs {
+		key := req.IdempotencyKey
+		if key == "" && hdrKey != "" {
+			key = fmt.Sprintf("%s:%d", hdrKey, i)
+		}
+		n, errs, err := s.build(ctx, tr, req, i, batchID, key, corr, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(errs) > 0 {
+			allErrs = append(allErrs, errs...)
+			continue
+		}
+		items = append(items, n)
+	}
+	return items, allErrs, nil
 }
 
 // ---- handlers --------------------------------------------------------------
@@ -153,7 +189,12 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if key == "" {
 		key = r.Header.Get("Idempotency-Key")
 	}
-	n, errs := s.build(req, 0, nil, key, CorrelationID(r.Context()), time.Now().UTC())
+	n, errs, err := s.build(r.Context(), newTemplateResolver(s.tpl), req, 0, nil, key, CorrelationID(r.Context()),
+		time.Now().UTC())
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
 	if len(errs) > 0 {
 		writeErr(w, http.StatusBadRequest, "validation_error", "request validation failed", errs)
 		return
@@ -179,23 +220,11 @@ func (s *Server) createBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	batchID := uuid.NewString()
-	hdrKey := r.Header.Get("Idempotency-Key")
-	corr := CorrelationID(r.Context())
-	now := time.Now().UTC()
-
-	items := make([]domain.Notification, 0, len(body.Notifications))
-	var allErrs []domain.FieldError
-	for i, req := range body.Notifications {
-		key := req.IdempotencyKey
-		if key == "" && hdrKey != "" {
-			key = fmt.Sprintf("%s:%d", hdrKey, i)
-		}
-		n, errs := s.build(req, i, &batchID, key, corr, now)
-		if len(errs) > 0 {
-			allErrs = append(allErrs, errs...)
-			continue
-		}
-		items = append(items, n)
+	items, allErrs, err := s.buildBatch(r.Context(), body.Notifications, &batchID, r.Header.Get("Idempotency-Key"),
+		CorrelationID(r.Context()), time.Now().UTC())
+	if err != nil {
+		s.internal(w, r, err)
+		return
 	}
 	if len(allErrs) > 0 { // all-or-nothing
 		writeErr(w, http.StatusBadRequest, "validation_error", "batch validation failed; nothing was created", allErrs)
